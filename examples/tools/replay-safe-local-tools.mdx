@@ -1,0 +1,267 @@
+---
+title: 'Build replay-safe local tools'
+description: 'Keep a repeated local tool call from reserving stock twice, with a durable SQLite ledger and model-free tests'
+icon: 'rotate'
+---
+
+A tool can finish its work before a caller receives the result. A retry may then run the same operation again. In Swarms, a local batch can also be replayed when [ToolManager retries execution](/api/tool-manager#retries-and-failures). Make the callable safe to repeat instead of relying on a model to remember that an earlier attempt succeeded.
+
+This guide uses the real [BaseTool executor](/api/tools) with recorded tool-call dictionaries. You do not construct an `Agent`, supply a provider key, or generate a model response. The checks cover local execution and storage behavior; they do not test a provider connection, an MCP server, or the quality of a model's decisions.
+
+## Use a logical operation ID
+
+Give each intended reservation an application-generated `request_id`. Keep it unchanged when you retry that reservation, even if a new response assigns a different tool-call `id`. A transport ID identifies a particular call in a conversation. The business ID identifies the operation you want to perform once.
+
+Do not generate a fresh business ID inside the callable. That turns every retry into a new operation. In a production application, scope IDs to the tenant and operation, and bind each ID to its original arguments. An ID alone is not an authorization check.
+
+| Incoming operation | Result |
+| --- | --- |
+| New ID with enough stock | Reserve units and store the result |
+| Same ID and same arguments | Return the stored result |
+| Same ID with different arguments | Reject the conflicting reuse |
+| Invalid quantity or insufficient stock | Leave both tables unchanged |
+
+## Install the tested revision
+
+Use Python 3.10 or later and Git. The commands pin the framework source used to validate this example, which reports version 18.0.1:
+
+```bash
+python -m pip install "swarms @ git+https://github.com/kyegomez/swarms.git@242c44525aa689189be98d8aee97f662abbf0287" pytest
+```
+
+The example uses Python's built-in `sqlite3` module. It creates only a temporary demonstration database during tests. There is no live inventory service or customer data.
+
+## Store the action and its result together
+
+Save the following as `reservation_tool.py`. The factory seeds one fictional item with ten units and returns a callable you can register with `BaseTool`.
+
+`BEGIN IMMEDIATE` serializes competing writers before they check the ledger. The stock change and request row commit in the same transaction. A failure before commit rolls back both writes; a replay after commit can recover the stored result even if the earlier response was lost.
+
+The database connection closes on every path, including an early return for an existing request. Returning a previously stored result is intentional: a later operation may have changed today's stock, but a retry should still receive the result of its original reservation.
+
+```python
+"""A local reservation tool whose request ledger survives retries."""
+
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+from typing import Callable
+
+
+def make_reservation_tool(
+    database: Path,
+) -> Callable[[str, str, int], dict[str, int]]:
+    """Create a replay-safe callable for one inventory database.
+
+    Args:
+        database: Path to a new demonstration database.
+
+    Returns:
+        A callable that reserves stock once per logical request.
+    """
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS stock "
+            "(sku TEXT PRIMARY KEY, available INTEGER NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS requests "
+            "(id TEXT PRIMARY KEY, sku TEXT, quantity INTEGER, "
+            "remaining INTEGER)"
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO stock VALUES (?, ?)",
+            ("demo-item", 10),
+        )
+
+    def reserve_stock(
+        request_id: str, sku: str, quantity: int
+    ) -> dict[str, int]:
+        """Reserve stock, returning the stored result on replay.
+
+        Args:
+            request_id: Stable application-generated operation ID.
+            sku: Item identifier in this store.
+            quantity: Positive integer number of units.
+
+        Returns:
+            The remaining stock recorded for this operation.
+        """
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("request_id must be a nonempty string")
+        if type(quantity) is not int or quantity <= 0:
+            raise ValueError("quantity must be a positive integer")
+
+        with closing(sqlite3.connect(database, timeout=5)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute(
+                "SELECT sku, quantity, remaining FROM requests "
+                "WHERE id = ?",
+                (request_id,),
+            ).fetchone()
+            if old is not None:
+                if old[:2] != (sku, quantity):
+                    raise ValueError(
+                        "request_id already has another payload"
+                    )
+                return {"remaining": old[2]}
+
+            row = db.execute(
+                "SELECT available FROM stock WHERE sku = ?", (sku,)
+            ).fetchone()
+            if row is None or row[0] < quantity:
+                raise ValueError("unknown item or insufficient stock")
+            remaining = row[0] - quantity
+            db.execute(
+                "UPDATE stock SET available = ? WHERE sku = ?",
+                (remaining, sku),
+            )
+            db.execute(
+                "INSERT INTO requests VALUES (?, ?, ?, ?)",
+                (request_id, sku, quantity, remaining),
+            )
+            return {"remaining": remaining}
+
+    return reserve_stock
+
+```
+
+## Verify replay through BaseTool
+
+Save this next file as `test_reservation_tool.py` beside the callable. Each fixture response supplies ordinary OpenAI-format tool-call JSON. `return_as_string=False` keeps the callable's dictionaries available for assertions; the default execution mode runs calls in a batch concurrently.
+
+The restart check constructs a new executor around the same database. The concurrency check submits two different transport IDs for one logical request. Both callers must receive the same result, while the stock table changes only once. The remaining checks prove that a conflicting payload, boolean or fractional quantity, or insufficient stock cannot create a ledger entry or alter the inventory.
+
+```python
+"""Exercise the tutorial through the real public Swarms executor."""
+
+from contextlib import closing
+import json
+import sqlite3
+
+import pytest
+from swarms import BaseTool
+from swarms.tools.base_tool import ToolExecutionError
+
+from reservation_tool import make_reservation_tool
+
+
+def call(request_id: str, quantity: int, call_id: str) -> dict:
+    """Build one recorded API tool call.
+
+    Args:
+        request_id: Logical operation identifier.
+        quantity: Requested stock amount.
+        call_id: Transport identifier, which may change on replay.
+
+    Returns:
+        An OpenAI-format tool-call dictionary.
+    """
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": "reserve_stock",
+            "arguments": json.dumps(
+                {
+                    "request_id": request_id,
+                    "sku": "demo-item",
+                    "quantity": quantity,
+                }
+            ),
+        },
+    }
+
+
+def execute(tool: BaseTool, calls: list[dict]) -> list:
+    """Execute a fixture response without invoking a model.
+
+    Args:
+        tool: Registered local executor.
+        calls: Recorded function calls.
+
+    Returns:
+        The callable results in call order.
+    """
+    response = {"choices": [{"message": {"tool_calls": calls}}]}
+    return tool.execute_function_calls_from_api_response(
+        response, return_as_string=False
+    )
+
+
+def stored(database):
+    with closing(sqlite3.connect(database)) as db:
+        return (
+            db.execute("SELECT available FROM stock").fetchone()[0],
+            db.execute("SELECT count(*) FROM requests").fetchone()[0],
+        )
+
+
+def test_replay_survives_a_new_executor(tmp_path):
+    database = tmp_path / "stock.db"
+    tool = BaseTool(tools=[make_reservation_tool(database)])
+    assert execute(tool, [call("order-1", 3, "call-1")]) == [
+        {"remaining": 7}
+    ]
+    replacement = BaseTool(tools=[make_reservation_tool(database)])
+    assert execute(replacement, [call("order-1", 3, "call-2")]) == [
+        {"remaining": 7}
+    ]
+    assert stored(database) == (7, 1)
+
+
+def test_parallel_duplicates_reserve_once(tmp_path):
+    database = tmp_path / "stock.db"
+    tool = BaseTool(tools=[make_reservation_tool(database)])
+    result = execute(
+        tool,
+        [call("order-1", 3, "call-1"), call("order-1", 3, "call-2")],
+    )
+    assert result == [{"remaining": 7}, {"remaining": 7}]
+    assert stored(database) == (7, 1)
+
+
+def test_reusing_an_id_with_other_arguments_fails(tmp_path):
+    database = tmp_path / "stock.db"
+    tool = BaseTool(tools=[make_reservation_tool(database)])
+    execute(tool, [call("order-1", 3, "call-1")])
+    with pytest.raises(ToolExecutionError, match="another payload"):
+        execute(tool, [call("order-1", 4, "call-2")])
+    assert stored(database) == (7, 1)
+
+
+@pytest.mark.parametrize("quantity", [0, -1, True, 1.5])
+def test_invalid_quantity_does_not_change_stock(tmp_path, quantity):
+    database = tmp_path / "stock.db"
+    tool = BaseTool(tools=[make_reservation_tool(database)])
+    with pytest.raises(ToolExecutionError, match="positive integer"):
+        execute(tool, [call("order-1", quantity, "call-1")])
+    assert stored(database) == (10, 0)
+
+
+def test_insufficient_stock_does_not_create_a_ledger_row(tmp_path):
+    database = tmp_path / "stock.db"
+    tool = BaseTool(tools=[make_reservation_tool(database)])
+    with pytest.raises(
+        ToolExecutionError, match="insufficient stock"
+    ):
+        execute(tool, [call("order-1", 11, "call-1")])
+    assert stored(database) == (10, 0)
+
+```
+
+Run the files without a provider key:
+
+```bash
+python -m pytest test_reservation_tool.py -q
+```
+
+The expected result is eight passing tests. To keep framework telemetry off for a fully disconnected run, set `SWARMS_TELEMETRY_ON=false` before starting Python. These tests were also run with outbound socket connections denied; no connection attempt or model call occurred.
+
+## Know the transaction boundary
+
+The guarantee here covers writes to one SQLite database. It does not make an email, remote API request, or another database part of that transaction. For a remote side effect, use the service's own idempotency mechanism or a transactional outbox rather than assuming a local request row can undo an external action.
+
+Keep successful request records for the whole period in which a retry can arrive. Deleting a ledger row too early allows an old ID to execute again. This example does not implement retention, user authentication, distributed replication, cancellation, or a framework retry scheduler.
+
+Finally, keep read-only queries separate from actions that change state. Replay safety protects a repeated reservation; it does not decide whether the caller should be allowed to reserve that item. Test those application permissions independently before connecting the callable to a model.
